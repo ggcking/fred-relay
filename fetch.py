@@ -2,32 +2,37 @@
 """
 fred-relay/fetch.py  —— 在 GitHub Action 中运行
 ================================================
-从 FRED JSON API 拉取 8 个危机面板序列，写成 data/<SID>.csv（date,value 升序）。
-GitHub 服务器出口能正常访问 FRED（无沙箱 Akamai 封锁），因此这是稳定、新鲜的数据源。
-CSV 由沙箱侧 fetch_fred_gh.py 从 raw.githubusercontent.com 拉取。
+从 FRED 免费 CSV 端点拉取序列，写成 data/<SID>.csv（date,value 升序）。
+无需 API key（fredgraph.csv 是公开端点）。
 
-依赖：仅标准库（urllib / csv / json）。
-环境变量：FRED_API_KEY（在仓库 Secrets 中配置）。
+CSV 由沙箱侧从 raw.githubusercontent.com 拉取。
 """
-import os, json, csv, time, urllib.request
+import os, csv, urllib.request, urllib.parse
 
-KEY = os.environ.get("FRED_API_KEY", "").strip()
-if not KEY:
-    raise SystemExit("ERROR: 未设置 FRED_API_KEY 环境变量（请在仓库 Secrets 中配置）")
-
-SERIES = ["UNRATE", "T10Y2Y", "VIXCLS", "IC4WSA", "PAYEMS", "SP500", "NASDAQCOM", "GDP"]
-API = ("https://api.stlouisfed.org/fred/series/observations"
-       "?series_id={sid}&api_key={key}&file_type=json&sort_order=asc&limit=100000")
+SERIES = ["UNRATE", "T10Y2Y", "VIXCLS", "IC4WSA", "PAYEMS", "SP500", "NASDAQCOM", "GDP",
+          "MULTPL/SHILLER_PE"]  # 弈X SPX CAPE 采集(2026-12-25 添加)
+CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv"
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 os.makedirs(OUT, exist_ok=True)
 
+
 def fetch_one(sid):
-    url = API.format(sid=sid, key=KEY)
-    req = urllib.request.Request(url, headers={"User-Agent": "fred-relay", "Accept": "application/json"})
-    data = json.loads(urllib.request.urlopen(req, timeout=60).read().decode("utf-8", "ignore"))
-    if "error_code" in data:
-        raise RuntimeError(f"FRED API {data.get('error_code')}: {data.get('error_message')}")
-    return data.get("observations", [])
+    """FRED CSV 端点 → [(date, value)]，跳过空值/点"""
+    params = urllib.parse.urlencode({"id": sid})
+    url = f"{CSV_URL}?{params}"
+    req = urllib.request.Request(url, headers={"User-Agent": "fred-relay/1.0"})
+    raw = urllib.request.urlopen(req, timeout=60).read().decode("utf-8", "ignore")
+    lines = raw.strip().split("\n")
+    rows = []
+    for line in lines[1:]:  # 跳表头
+        parts = line.split(",")
+        if len(parts) == 2 and parts[1] not in (".", "", " "):
+            try:
+                rows.append((parts[0], parts[1]))
+            except Exception:
+                continue
+    return rows
+
 
 def main():
     total = 0
@@ -37,20 +42,19 @@ def main():
         except Exception as e:
             print(f"  [WARN] {sid} 拉取失败: {e}")
             continue
-        path = os.path.join(OUT, sid + ".csv")
+        safe_sid = sid.replace("/", "-")  # 文件名不能含路径分隔符
+        path = os.path.join(OUT, safe_sid + ".csv")
         n = 0
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             w.writerow(["date", "value"])
-            for o in obs:
-                v = o.get("value", "")
-                if v in (".", "", None):
-                    continue
-                w.writerow([o.get("date", ""), v])
+            for date, val in obs:
+                w.writerow([date, val])
                 n += 1
-        print(f"  [OK] {sid}: {n} 行 -> data/{sid}.csv")
+        print(f"  [OK] {sid}: {n} 行 -> data/{safe_sid}.csv")
         total += n
     print(f"完成：共写入 {total} 行。")
+
 
 if __name__ == "__main__":
     main()
